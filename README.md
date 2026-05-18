@@ -1,6 +1,6 @@
 # gmove2usb
 
-A tiny Bash helper for moving `*.gcode` files from the current folder onto a mounted USB drive — handy when you slice a model and want to shuttle it to your printer's SD card or USB stick.
+A tiny Bash helper for moving `*.gcode` files from the current folder onto a mounted USB drive — handy when you slice a model and want to shuttle it to your printer's SD card or USB stick. (Yes I know who tf is using physical media in 2026 hehe)
 
 ## What it does
 
