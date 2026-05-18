@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# gmove2usb — move *.gcode from the current directory onto a mounted USB drive.
+set -euo pipefail
+shopt -s nullglob
+
+human() { numfmt --to=iec --suffix=B "$1" 2>/dev/null || echo "${1}B"; }
+
+files=( *.gcode )
+if (( ${#files[@]} == 0 )); then
+    echo "No .gcode files in $(pwd)." >&2
+    exit 1
+fi
+
+needed=$(du -cb -- "${files[@]}" | tail -1 | awk '{print $1}')
+echo "Found ${#files[@]} .gcode file(s), total $(human "$needed"):"
+for f in "${files[@]}"; do printf "  %s\n" "$f"; done
+echo
+
+mounts=()
+for base in "/media/$USER" "/run/media/$USER"; do
+    [[ -d "$base" ]] || continue
+    for c in "$base"/*; do
+        [[ -d "$c" ]] && mountpoint -q "$c" && mounts+=( "$c" )
+    done
+done
+
+if (( ${#mounts[@]} == 0 )); then
+    echo "No mounted USB drive under /media/$USER or /run/media/$USER." >&2
+    echo "Plug it in and open the file manager once so it auto-mounts, then retry." >&2
+    exit 1
+fi
+
+if (( ${#mounts[@]} == 1 )); then
+    mount_root="${mounts[0]}"
+    avail=$(df -B1 --output=avail "$mount_root" | tail -1 | tr -d ' ')
+    echo "Destination: $mount_root ($(human "$avail") free)"
+else
+    echo "Available USB drives:"
+    for i in "${!mounts[@]}"; do
+        avail=$(df -B1 --output=avail "${mounts[$i]}" | tail -1 | tr -d ' ')
+        printf "  [%d] %s  (%s free)\n" "$((i+1))" "${mounts[$i]}" "$(human "$avail")"
+    done
+    read -rp "Pick a drive [1-${#mounts[@]}]: " choice
+    if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#mounts[@]} )); then
+        echo "Invalid choice." >&2
+        exit 1
+    fi
+    mount_root="${mounts[$((choice-1))]}"
+fi
+
+dest="$mount_root"
+read -rp "Subfolder on drive (Enter for root): " sub
+if [[ -n "${sub:-}" ]]; then
+    dest="$mount_root/$sub"
+    mkdir -p -- "$dest"
+fi
+
+avail=$(df -B1 --output=avail "$dest" | tail -1 | tr -d ' ')
+if (( needed > avail )); then
+    echo "Not enough space: need $(human "$needed"), have $(human "$avail")." >&2
+    exit 1
+fi
+
+read -rp "Move ${#files[@]} file(s) to $dest ? [Y/n] " yn
+case "${yn:-y}" in [Nn]*) echo "Cancelled."; exit 0 ;; esac
+
+mv -iv -- "${files[@]}" "$dest"/
+echo "Flushing writes to disk..."
+sync
+echo "Done."
+
+read -rp "Unmount $mount_root now? [Y/n] " un
+case "${un:-y}" in
+    [Nn]*) echo "Left mounted." ;;
+    *)
+        device=$(findmnt -no SOURCE "$mount_root" || true)
+        if [[ -z "$device" ]]; then
+            echo "Could not resolve device for $mount_root." >&2
+            exit 1
+        fi
+        if udisksctl unmount -b "$device"; then
+            echo "Unmounted. Safe to unplug."
+        else
+            echo "Unmount failed — a process may still have files open on the drive." >&2
+            exit 1
+        fi
+        ;;
+esac
