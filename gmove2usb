@@ -56,8 +56,8 @@ choose_dest() {
                 key+="$rest"
             fi
             case "$key" in
-                $'\e[A'|k) (( sel = (sel - 1 + n) % n )) ;;
-                $'\e[B'|j) (( sel = (sel + 1) % n )) ;;
+                $'\e[A'|k) sel=$(( (sel - 1 + n) % n )) ;;
+                $'\e[B'|j) sel=$(( (sel + 1) % n )) ;;
                 q) printf '\e[?25h'; echo; echo "Cancelled."; exit 0 ;;
                 '') break ;;   # Enter
             esac
@@ -82,6 +82,184 @@ choose_dest() {
     done
 }
 
+# detect_drive — find mounted USB drives and set the global $mount_root.
+# Auto-picks when there is only one; shows a numbered menu otherwise.
+detect_drive() {
+    local mounts=() base c
+    for base in "/media/$USER" "/run/media/$USER"; do
+        [[ -d "$base" ]] || continue
+        for c in "$base"/*; do
+            [[ -d "$c" ]] && mountpoint -q "$c" && mounts+=( "$c" )
+        done
+    done
+
+    if (( ${#mounts[@]} == 0 )); then
+        echo "No mounted USB drive under /media/$USER or /run/media/$USER." >&2
+        echo "Plug it in and open the file manager once so it auto-mounts, then retry." >&2
+        exit 1
+    fi
+
+    if (( ${#mounts[@]} == 1 )); then
+        mount_root="${mounts[0]}"
+        local avail; avail=$(df -B1 --output=avail "$mount_root" | tail -1 | tr -d ' ')
+        echo "Drive: $mount_root ($(human "$avail") free)"
+    else
+        echo "Available USB drives:"
+        local i avail
+        for i in "${!mounts[@]}"; do
+            avail=$(df -B1 --output=avail "${mounts[$i]}" | tail -1 | tr -d ' ')
+            printf "  [%d] %s  (%s free)\n" "$((i+1))" "${mounts[$i]}" "$(human "$avail")"
+        done
+        local choice
+        read -rp "Pick a drive [1-${#mounts[@]}]: " choice
+        if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#mounts[@]} )); then
+            echo "Invalid choice." >&2
+            exit 1
+        fi
+        mount_root="${mounts[$((choice-1))]}"
+    fi
+}
+
+# unmount_drive — offer to unmount $mount_root via udisksctl (no sudo needed).
+unmount_drive() {
+    local un device
+    read -rp "Unmount $mount_root now? [Y/n] " un
+    case "${un:-y}" in
+        [Nn]*) echo "Left mounted." ;;
+        *)
+            device=$(findmnt -no SOURCE "$mount_root" || true)
+            if [[ -z "$device" ]]; then
+                echo "Could not resolve device for $mount_root." >&2
+                exit 1
+            fi
+            if udisksctl unmount -b "$device"; then
+                echo "Unmounted. Safe to unplug."
+            else
+                echo "Unmount failed — a process may still have files open on the drive." >&2
+                exit 1
+            fi
+            ;;
+    esac
+}
+
+# choose_archive_folders — checkbox picker of top-level folders on the drive that
+# contain *.gcode files (the archive/ folder itself is skipped). Space toggles a
+# folder, Enter confirms. Sets the global array $picked to the chosen names.
+# Returns non-zero if there is nothing on the drive to archive.
+choose_archive_folders() {
+    picked=()
+    local names=() counts=() sizes=() d base gc
+    for d in "$mount_root"/*/; do
+        [[ -d "$d" ]] || continue
+        base="$(basename "$d")"
+        [[ "$base" == "archive" ]] && continue
+        gc=( "$d"*.gcode )
+        if (( ${#gc[@]} == 0 )); then continue; fi
+        names+=( "$base" )
+        counts+=( "${#gc[@]}" )
+        sizes+=( "$(du -cb -- "${gc[@]}" | tail -1 | awk '{print $1}')" )
+    done
+
+    if (( ${#names[@]} == 0 )); then
+        echo "No folders with .gcode files to archive on $mount_root." >&2
+        return 1
+    fi
+
+    local n=${#names[@]} sel=0 first=1 key i checked=()
+    for ((i = 0; i < n; i++)); do checked+=( 0 ); done
+
+    printf '\e[?25l'   # hide cursor while navigating
+    echo "Pick folders to archive into $mount_root/archive:"
+    echo "(arrows/jk move, Space toggles, Enter confirms, q cancels)"
+    while true; do
+        if (( first )); then first=0; else printf '\e[%dA' "$n"; fi
+        for i in "${!names[@]}"; do
+            printf '\e[2K'
+            local mark="[ ]"
+            if (( checked[i] )); then mark="[x]"; fi
+            local row
+            row="$(printf ' %s %-16s (%s gcode, %s)' \
+                "$mark" "${names[$i]}/" "${counts[$i]}" "$(human "${sizes[$i]}")")"
+            if (( i == sel )); then
+                printf '\e[7m%s\e[0m\n' "$row"
+            else
+                printf '%s\n' "$row"
+            fi
+        done
+
+        IFS= read -rsn1 key || { key=q; }
+        if [[ "$key" == $'\e' ]]; then
+            local rest=""
+            read -rsn2 -t 0.05 rest || true
+            key+="$rest"
+        fi
+        case "$key" in
+            $'\e[A'|k) sel=$(( (sel - 1 + n) % n )) ;;
+            $'\e[B'|j) sel=$(( (sel + 1) % n )) ;;
+            ' ')       checked[sel]=$(( checked[sel] ^ 1 )) ;;
+            q) printf '\e[?25h'; echo; echo "Cancelled."; exit 0 ;;
+            '') break ;;   # Enter
+        esac
+    done
+
+    printf '\e[%dA\e[J' "$n"
+    printf '\e[?25h'
+
+    for i in "${!names[@]}"; do
+        if (( checked[i] )); then picked+=( "${names[$i]}" ); fi
+    done
+}
+
+usage() {
+    cat <<'EOF'
+Usage: gmove2usb [--archive|--clean] [-h|--help]
+
+  (no option)         Move *.gcode from the current directory onto a USB drive.
+  --archive, --clean  Tidy the drive: pick folders whose *.gcode files are moved
+                      into an archive/ folder at the drive root (non-destructive).
+  -h, --help          Show this help.
+EOF
+}
+
+mode=normal
+case "${1:-}" in
+    --archive|--clean) mode=archive ;;
+    -h|--help)         usage; exit 0 ;;
+    "")                ;;
+    *)                 echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+esac
+
+# ---- archive mode: sweep selected folders' *.gcode into <drive>/archive/ ----
+if [[ "$mode" == archive ]]; then
+    if [[ ! -t 0 || ! -t 1 ]]; then
+        echo "--archive needs an interactive terminal." >&2
+        exit 1
+    fi
+    detect_drive
+    if ! choose_archive_folders; then
+        exit 0
+    fi
+    if (( ${#picked[@]} == 0 )); then
+        echo "No folders selected — nothing to archive."
+    else
+        archive_root="$mount_root/archive"
+        echo "Archiving into $archive_root:"
+        for f in "${picked[@]}"; do printf "  %s/\n" "$f"; done
+        read -rp "Proceed? [Y/n] " yn
+        case "${yn:-y}" in [Nn]*) echo "Cancelled."; exit 0 ;; esac
+        for f in "${picked[@]}"; do
+            mkdir -p -- "$archive_root/$f"
+            mv -iv -- "$mount_root/$f"/*.gcode "$archive_root/$f"/
+        done
+        echo "Flushing writes to disk..."
+        sync
+        echo "Done."
+    fi
+    unmount_drive
+    exit 0
+fi
+
+# ---- normal mode: move local *.gcode onto the drive ----
 files=( *.gcode )
 if (( ${#files[@]} == 0 )); then
     echo "No .gcode files in $(pwd)." >&2
@@ -93,37 +271,7 @@ echo "Found ${#files[@]} .gcode file(s), total $(human "$needed"):"
 for f in "${files[@]}"; do printf "  %s\n" "$f"; done
 echo
 
-mounts=()
-for base in "/media/$USER" "/run/media/$USER"; do
-    [[ -d "$base" ]] || continue
-    for c in "$base"/*; do
-        [[ -d "$c" ]] && mountpoint -q "$c" && mounts+=( "$c" )
-    done
-done
-
-if (( ${#mounts[@]} == 0 )); then
-    echo "No mounted USB drive under /media/$USER or /run/media/$USER." >&2
-    echo "Plug it in and open the file manager once so it auto-mounts, then retry." >&2
-    exit 1
-fi
-
-if (( ${#mounts[@]} == 1 )); then
-    mount_root="${mounts[0]}"
-    avail=$(df -B1 --output=avail "$mount_root" | tail -1 | tr -d ' ')
-    echo "Destination: $mount_root ($(human "$avail") free)"
-else
-    echo "Available USB drives:"
-    for i in "${!mounts[@]}"; do
-        avail=$(df -B1 --output=avail "${mounts[$i]}" | tail -1 | tr -d ' ')
-        printf "  [%d] %s  (%s free)\n" "$((i+1))" "${mounts[$i]}" "$(human "$avail")"
-    done
-    read -rp "Pick a drive [1-${#mounts[@]}]: " choice
-    if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#mounts[@]} )); then
-        echo "Invalid choice." >&2
-        exit 1
-    fi
-    mount_root="${mounts[$((choice-1))]}"
-fi
+detect_drive
 
 if [[ -t 0 && -t 1 ]]; then
     choose_dest                 # arrow-key browser sets $dest
@@ -149,20 +297,4 @@ echo "Flushing writes to disk..."
 sync
 echo "Done."
 
-read -rp "Unmount $mount_root now? [Y/n] " un
-case "${un:-y}" in
-    [Nn]*) echo "Left mounted." ;;
-    *)
-        device=$(findmnt -no SOURCE "$mount_root" || true)
-        if [[ -z "$device" ]]; then
-            echo "Could not resolve device for $mount_root." >&2
-            exit 1
-        fi
-        if udisksctl unmount -b "$device"; then
-            echo "Unmounted. Safe to unplug."
-        else
-            echo "Unmount failed — a process may still have files open on the drive." >&2
-            exit 1
-        fi
-        ;;
-esac
+unmount_drive
