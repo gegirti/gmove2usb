@@ -8,6 +8,38 @@ trap 'printf "\e[?25h"' EXIT
 
 human() { numfmt --to=iec --suffix=B "$1" 2>/dev/null || echo "${1}B"; }
 
+# move_verified DEST FILE... — copy each FILE into DEST/, flush to disk, then
+# (unless --no-verify) sha256-compare source vs. copy. Sources are deleted only
+# after every file verifies; on any mismatch the sources are kept and the run
+# aborts, leaving the suspect copy on the drive for inspection.
+move_verified() {
+    local dest="$1"; shift
+    local files=( "$@" ) f base
+    for f in "${files[@]}"; do
+        base="$(basename "$f")"
+        printf '  copy   %s -> %s/\n' "$base" "$dest"
+        cp -- "$f" "$dest/$base"
+    done
+    echo "Flushing writes to disk..."
+    sync
+    if (( verify )); then
+        local src_sum dst_sum
+        for f in "${files[@]}"; do
+            base="$(basename "$f")"
+            src_sum=$(sha256sum -- "$f"          | awk '{print $1}')
+            dst_sum=$(sha256sum -- "$dest/$base" | awk '{print $1}')
+            if [[ "$src_sum" != "$dst_sum" ]]; then
+                echo "CHECKSUM MISMATCH: $base — sources kept, nothing deleted." >&2
+                exit 1
+            fi
+            printf '  verify %s  ok (%s)\n' "$base" "${src_sum:0:12}"
+        done
+    fi
+    for f in "${files[@]}"; do
+        rm -- "$f"
+    done
+}
+
 # choose_dest — arrow-key browser for the destination folder on the drive.
 # Starts at $mount_root, lets you drill into subfolders, and sets the global
 # $dest to the chosen path. Needs a TTY.
@@ -212,22 +244,29 @@ choose_archive_folders() {
 
 usage() {
     cat <<'EOF'
-Usage: gmove2usb [--archive|--clean] [-h|--help]
+Usage: gmove2usb [--archive|--clean] [--no-verify] [-h|--help]
 
   (no option)         Move *.gcode from the current directory onto a USB drive.
   --archive, --clean  Tidy the drive: pick folders whose *.gcode files are moved
                       into an archive/ folder at the drive root (non-destructive).
+  --verify            Sha256-check each file after copying (default: on).
+  --no-verify         Skip the checksum check (faster; source is trusted).
   -h, --help          Show this help.
 EOF
 }
 
 mode=normal
-case "${1:-}" in
-    --archive|--clean) mode=archive ;;
-    -h|--help)         usage; exit 0 ;;
-    "")                ;;
-    *)                 echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
-esac
+verify=1
+while (( $# )); do
+    case "$1" in
+        --archive|--clean) mode=archive ;;
+        --verify)          verify=1 ;;
+        --no-verify)       verify=0 ;;
+        -h|--help)         usage; exit 0 ;;
+        *)                 echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+    esac
+    shift
+done
 
 # ---- archive mode: sweep selected folders' *.gcode into <drive>/archive/ ----
 if [[ "$mode" == archive ]]; then
@@ -249,10 +288,10 @@ if [[ "$mode" == archive ]]; then
         case "${yn:-y}" in [Nn]*) echo "Cancelled."; exit 0 ;; esac
         for f in "${picked[@]}"; do
             mkdir -p -- "$archive_root/$f"
-            mv -iv -- "$mount_root/$f"/*.gcode "$archive_root/$f"/
+            move_verified "$archive_root/$f" "$mount_root/$f"/*.gcode
+            # Drop the source folder if nothing else is left in it.
+            rmdir --ignore-fail-on-non-empty -- "$mount_root/$f"
         done
-        echo "Flushing writes to disk..."
-        sync
         echo "Done."
     fi
     unmount_drive
@@ -292,9 +331,7 @@ fi
 read -rp "Move ${#files[@]} file(s) to $dest ? [Y/n] " yn
 case "${yn:-y}" in [Nn]*) echo "Cancelled."; exit 0 ;; esac
 
-mv -iv -- "${files[@]}" "$dest"/
-echo "Flushing writes to disk..."
-sync
+move_verified "$dest" "${files[@]}"
 echo "Done."
 
 unmount_drive
