@@ -3,7 +3,84 @@
 set -euo pipefail
 shopt -s nullglob
 
+# Always restore the terminal cursor, even on cancel or Ctrl-C.
+trap 'printf "\e[?25h"' EXIT
+
 human() { numfmt --to=iec --suffix=B "$1" 2>/dev/null || echo "${1}B"; }
+
+# choose_dest — arrow-key browser for the destination folder on the drive.
+# Starts at $mount_root, lets you drill into subfolders, and sets the global
+# $dest to the chosen path. Needs a TTY.
+choose_dest() {
+    local cur="$mount_root"
+    while true; do
+        # Immediate subdirectories of the current level (nullglob => empty if none).
+        local subs=() d
+        for d in "$cur"/*/; do
+            [[ -d "$d" ]] && subs+=( "$(basename "$d")" )
+        done
+
+        # Build parallel arrays: actions[] = what Enter does, labels[] = shown text.
+        local actions=() labels=()
+        local rel="${cur#"$mount_root"}"; rel="${rel#/}"
+        actions+=( "use" ); labels+=( "> move files HERE  (${rel:-USB root})" )
+        actions+=( "new" ); labels+=( "+ new folder..." )
+        if [[ "$cur" != "$mount_root" ]]; then
+            actions+=( "up" ); labels+=( ".. up one level" )
+        fi
+        local s
+        for s in "${subs[@]}"; do
+            actions+=( "cd:$s" ); labels+=( "  $s/" )
+        done
+
+        local n=${#actions[@]} sel=0 first=1 key
+
+        printf '\e[?25l'   # hide cursor while navigating
+        echo "Move files to (in $mount_root):"
+        while true; do
+            if (( first )); then first=0; else printf '\e[%dA' "$n"; fi
+            local i
+            for i in "${!labels[@]}"; do
+                printf '\e[2K'
+                if (( i == sel )); then
+                    printf '\e[7m%s\e[0m\n' "${labels[$i]}"
+                else
+                    printf '%s\n' "${labels[$i]}"
+                fi
+            done
+
+            IFS= read -rsn1 key || { key=q; }
+            if [[ "$key" == $'\e' ]]; then
+                local rest=""
+                read -rsn2 -t 0.05 rest || true   # grab the "[A"/"[B" tail
+                key+="$rest"
+            fi
+            case "$key" in
+                $'\e[A'|k) (( sel = (sel - 1 + n) % n )) ;;
+                $'\e[B'|j) (( sel = (sel + 1) % n )) ;;
+                q) printf '\e[?25h'; echo; echo "Cancelled."; exit 0 ;;
+                '') break ;;   # Enter
+            esac
+        done
+
+        # Erase the menu so the next level (or the rest of the run) starts clean.
+        printf '\e[%dA\e[J' "$n"
+        printf '\e[?25h'
+
+        local choice="${actions[$sel]}"
+        case "$choice" in
+            use) dest="$cur"; return ;;
+            new)
+                local name
+                read -rp "New folder name: " name
+                [[ -n "$name" ]] || continue
+                dest="$cur/$name"; return
+                ;;
+            up)    cur="$(dirname "$cur")" ;;
+            cd:*)  cur="$cur/${choice#cd:}" ;;
+        esac
+    done
+}
 
 files=( *.gcode )
 if (( ${#files[@]} == 0 )); then
@@ -48,12 +125,15 @@ else
     mount_root="${mounts[$((choice-1))]}"
 fi
 
-dest="$mount_root"
-read -rp "Subfolder on drive (Enter for root): " sub
-if [[ -n "${sub:-}" ]]; then
-    dest="$mount_root/$sub"
-    mkdir -p -- "$dest"
+if [[ -t 0 && -t 1 ]]; then
+    choose_dest                 # arrow-key browser sets $dest
+else
+    # Non-interactive fallback: keep the old typed prompt.
+    dest="$mount_root"
+    read -rp "Subfolder on drive (Enter for root): " sub
+    [[ -n "${sub:-}" ]] && dest="$mount_root/$sub"
 fi
+mkdir -p -- "$dest"             # no-op for existing dirs / root; creates new ones
 
 avail=$(df -B1 --output=avail "$dest" | tail -1 | tr -d ' ')
 if (( needed > avail )); then
